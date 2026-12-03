@@ -27,6 +27,14 @@ pip install -r requirements.txt
 | `KIMI_API_KEY` | 空 | 使用 Kimi 后端时必填 |
 | `KIMI_BASE_URL` | `https://api.moonshot.cn/v1` | Kimi API 地址 |
 | `KIMI_MODEL` | `moonshot-v1-8k` | Kimi 模型名 |
+| `AUDIO_RATE` | `16000` | 采样率 |
+| `AUDIO_CHUNK` | `4096` | 缓冲区帧数 |
+| `SILENCE_THRESHOLD` | `0.03` | 静音检测阈值 |
+| `SILENCE_CHUNKS` | `3` | 连续静音帧触发处理 |
+| `MIN_AUDIO_LENGTH` | `0.8` | 最短有效音频（秒） |
+| `MAX_AUDIO_LENGTH` | `15.0` | 最长音频段（秒） |
+| `MAX_TRANSCRIPT_LENGTH` | `500` | 累积文本最大长度 |
+| `MAX_SILENCE_WAIT` | `5.0` | 最长静音等待（秒） |
 
 示例：
 
