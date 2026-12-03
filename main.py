@@ -1,393 +1,377 @@
-# Standard library imports
+"""实时语音转写与翻译工具.
+
+捕获系统音频，使用 Whisper 转写为英文，再翻译为中文并实时显示。
+翻译后端可选本地 OPUS-MT 模型或 Kimi API。
+"""
+
 import logging
 import os
+import queue
 import re
 import threading
 import time
 import warnings
+from dataclasses import dataclass, field
+from typing import Callable
 
-# Third-party imports
 import numpy as np
 import soundcard as sc
 import torch
 import whisper
 from soundcard import SoundcardRuntimeWarning
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
-from openai import OpenAI
+from transformers import AutoModelForSeq2SeqLM, AutoTokenizer
 
-# Initialize logging and warnings
 warnings.filterwarnings("ignore", category=SoundcardRuntimeWarning)
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    handlers=[
-        logging.StreamHandler(),  # Output to console
-        logging.FileHandler('app.log', encoding='utf-8')  # Specify UTF-8 encoding
-    ]
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    handlers=[logging.StreamHandler()],
 )
+logger = logging.getLogger(__name__)
 
-# --------------Initialize Whisper Model----------------------
-def load_whisper_model(model_size="tiny"):
-    """
-    Load Whisper model from local path or download if not available
-    Args:
-        model_size: Size of the model ('tiny', 'base', 'small', 'medium', 'large')
-    Returns:
-        Loaded Whisper model
-    """
-    # Validate model size
-    valid_sizes = ['tiny', 'base', 'small', 'medium', 'large']
-    if model_size not in valid_sizes:
-        raise ValueError(f"Invalid model size. Must be one of: {valid_sizes}")
 
-    # Set device (GPU if available)
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    
-    # Create model path
-    model_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models", model_size)
+@dataclass
+class Config:
+    """运行时配置，全部可通过环境变量覆盖."""
+
+    whisper_model: str = field(
+        default_factory=lambda: os.getenv("WHISPER_MODEL", "base")
+    )
+    translation_backend: str = field(
+        default_factory=lambda: os.getenv("TRANSLATION_BACKEND", "local")
+    )
+    kimi_api_key: str = field(default_factory=lambda: os.getenv("KIMI_API_KEY", ""))
+    kimi_base_url: str = field(
+        default_factory=lambda: os.getenv("KIMI_BASE_URL", "https://api.moonshot.cn/v1")
+    )
+    kimi_model: str = field(default_factory=lambda: os.getenv("KIMI_MODEL", "moonshot-v1-8k"))
+
+    rate: int = 16000
+    chunk: int = 4096
+    silence_threshold: float = 0.03
+    silence_chunks: int = 3
+    min_audio_length: float = 0.8
+    max_audio_length: float = 15.0
+    max_transcript_length: int = 500
+    max_silence_wait: float = 5.0
+
+    model_dir: str = field(
+        default_factory=lambda: os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "models"
+        )
+    )
+
+    def __post_init__(self) -> None:
+        valid_whisper = {"tiny", "base", "small", "medium", "large"}
+        if self.whisper_model not in valid_whisper:
+            raise ValueError(f"WHISPER_MODEL 必须是 {sorted(valid_whisper)} 之一")
+        if self.translation_backend not in {"local", "kimi"}:
+            raise ValueError("TRANSLATION_BACKEND 只能是 'local' 或 'kimi'")
+        if self.translation_backend == "kimi" and not self.kimi_api_key:
+            raise ValueError("使用 Kimi 后端时必须设置环境变量 KIMI_API_KEY")
+
+
+def pick_device() -> str:
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def load_whisper_model(config: Config):
+    """Whisper 会自动把模型缓存到 download_root，无需手动 save_pretrained."""
+    model_path = os.path.join(config.model_dir, config.whisper_model)
     os.makedirs(model_path, exist_ok=True)
-
-    try:
-        # Try loading from local cache
-        model = whisper.load_model(model_size, download_root=model_path, device=device)
-        logging.info(f"Model ***[{model_size}]*** loaded from local cache on {device.upper()}")
-    except (FileNotFoundError, RuntimeError) as e:
-        logging.warning(f"Cannot load model locally: {e}")
-        logging.info("Downloading model...")
-        try:
-            model = whisper.load_model(model_size, device=device)
-            logging.info(f"Model download completed on {device.upper()}")
-            # Save model to cache
-            model.save_pretrained(model_path)
-            logging.info(f"Model cached locally at {model_path}")
-        except Exception as download_error:
-            logging.error(f"Failed to download model: {download_error}")
-            raise
-    
+    device = pick_device()
+    logger.info("加载 Whisper 模型 [%s]，设备: %s", config.whisper_model, device.upper())
+    model = whisper.load_model(
+        config.whisper_model, download_root=model_path, device=device
+    )
     return model
 
-# --------------Audio Configuration----------------------
-# Audio parameters
-CLEAR_CONSOLE = False  # Switch to clear the console
-RATE = 16000          # Sample rate
-CHUNK = 4096          # Buffer size
-SILENCE_THRESHOLD = 0.03  # Threshold for silence detection
-SILENCE_CHUNKS = 3    # Number of consecutive silent chunks to trigger processing
-MIN_AUDIO_LENGTH = 0.8  # Minimum valid audio length (seconds)
-MAX_AUDIO_LENGTH = 15   # Maximum audio segment length (seconds)
-MAX_LENGTH = 500      # Reduced maximum recorded text length
 
-# Initialize global variables
-audio_buffer = np.empty((0,), dtype=np.float32)
-is_recording = True   # Global flag to control recording
-final_transcription = ""  # Store final concatenated result
-translator = None     # Global translator object
-last_sentence = ""    # Store the last sentence
-processing_buffer = None  # Buffer for processing
-buffer_lock = threading.Lock()  # Lock for buffer synchronization
-processing_thread = None  # Thread for audio processing
-# Initialize translation model (lazy loading will handle it)
-translator = None
+def to_mono(data: np.ndarray) -> np.ndarray:
+    """soundcard 返回 (frames, channels)，多声道沿 channels 轴取均值."""
+    data = np.asarray(data, dtype=np.float32)
+    if data.ndim > 1:
+        data = data.mean(axis=1)
+    return data
 
-# 添加翻译模型选择配置
-TRANSLATION_MODEL = "local"  # 可选值: "kimi" 或 "local"
-KIMI_API_KEY = "your-kimi-api-key"
-KIMI_BASE_URL = "https://api.moonshot.cn/v1"
 
-# 初始化 Kimi 客户端
-kimi_client = OpenAI(
-    api_key=KIMI_API_KEY,
-    base_url=KIMI_BASE_URL,
-)
+def is_sentence_end(text: str) -> bool:
+    return bool(text) and text.rstrip().endswith((".", "?", "!", "。", "？", "！"))
 
-def is_sentence_end(text):
-    """Check if text ends with proper sentence termination punctuation"""
-    if not text:
-        return False
-    return text.rstrip().endswith(('.', '?', '!', '。', '？', '！'))
 
-def process_audio(audio_data):
-    """Process audio data through Whisper model for transcription"""
-    duration = len(audio_data) / RATE
-    if duration < MIN_AUDIO_LENGTH:
-        return ""
-    try:
-        # Convert multi-channel to mono and ensure float32 format
-        if audio_data.ndim > 1:
-            audio_data = np.mean(audio_data, axis=0)
-        audio_data = audio_data.astype(np.float32)
-        
-        # Ensure audio data length is a multiple of 16000 (1 second)
-        if len(audio_data) % 16000 != 0:
-            padding_length = 16000 - (len(audio_data) % 16000)
-            audio_data = np.pad(audio_data, (0, padding_length), mode='constant')
-        
-        transcription = transcription_model.transcribe(audio_data)
-        return transcription['text']  # Extract text from the dictionary
-    except Exception as e:
-        #logging.error(f"Transcription failed: {e}")
-        return ""
+def smart_append_text(current: str, new: str) -> str:
+    """拼接文本，去除相邻重复片段（重叠检测限定在末尾256字符内）."""
+    new = new.lstrip()
+    if not new:
+        return current
+    if not current:
+        return new
 
-def smart_append_text(current_text, new_text):
-    """
-    Intelligently append new text to current text, avoiding duplicates and handling sentence breaks
-    Args:
-        current_text: Existing transcribed text
-        new_text: New text to append
-    Returns:
-        Combined text with proper spacing and formatting
-    """
-    if not new_text:
-        return current_text
-    
-    new_text = new_text.lstrip()
-    if not current_text:
-        return new_text
-    
-    # Check for overlapping text
-    overlap_length = 0
-    max_check = min(len(current_text), len(new_text))
-    
-    for i in range(1, max_check + 1):
-        if current_text[-i:] == new_text[:i]:
-            overlap_length = i
-    
-    if overlap_length > 0:
-        return current_text + new_text[overlap_length:]
-    
-    if not current_text.endswith((' ', '.', '?', '!', ',', ';', ':', '-')):
-        return current_text + " " + new_text
-    
-    return current_text + new_text
+    window = current[-256:]
+    overlap = 0
+    for i in range(min(len(window), len(new)), 0, -1):
+        if window[-i:] == new[:i]:
+            overlap = i
+            break
+    if overlap:
+        return current + new[overlap:]
+    if current[-1] not in " .?!,;:-，。？！；：":
+        return current + " " + new
+    return current + new
 
-def translate_with_kimi(text):
-    """使用 Kimi API 进行翻译"""
-    if not text or text.isspace():
-        return ""
-    
-    try:
-        completion = kimi_client.chat.completions.create(
-            model="moonshot-v1-8k",
-            messages=[
-                {"role": "system", "content": "你是 Kimi，一个中英翻译官，可以将英文翻译成中文。回复只输出答案，不要输出多余的内容。"},
-                {"role": "user", "content": text}
-            ],
-            temperature=0.3,
-        )
-        return completion.choices[0].message.content
-    except Exception as e:
-        logging.error(f"Kimi translation failed: {e}")
+
+def trim_transcript(text: str, max_length: int) -> str:
+    """超长时按句子/词边界裁剪，避免截断在单词中间."""
+    if len(text) <= max_length:
         return text
+    clipped = text[-max_length:]
+    match = re.search(r"[.!?。？！\s]", clipped)
+    return clipped[match.start() + 1:] if match else clipped
 
-def translate_to_chinese(text):
-    """根据配置选择翻译模型"""
-    global translator
-    
-    if not text or text.isspace():
-        return ""
-    
-    if TRANSLATION_MODEL == "kimi":
-        return translate_with_kimi(text)
-    
-    # 以下是原有的本地模型翻译逻辑
-    if translator is None:
-        model_path = os.path.join(
-            os.path.dirname(os.path.abspath(__file__)), 
-            "translation_model/opus-mt-en-zh"
-        )
-        os.makedirs(model_path, exist_ok=True)
-        
+
+class Translator:
+    """翻译后端，模型按需加载."""
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self._local_model = None
+        self._kimi_client = None
+
+    def translate(self, text: str) -> str:
+        if not text or not text.strip():
+            return ""
+        if self.config.translation_backend == "kimi":
+            return self._translate_kimi(text)
+        return self._translate_local(text)
+
+    def _translate_kimi(self, text: str) -> str:
+        if self._kimi_client is None:
+            from openai import OpenAI
+
+            self._kimi_client = OpenAI(
+                api_key=self.config.kimi_api_key,
+                base_url=self.config.kimi_base_url,
+            )
         try:
-            device = "cuda" if torch.cuda.is_available() else "cpu"
-            tokenizer = AutoTokenizer.from_pretrained(model_path)
-            model = AutoModelForSeq2SeqLM.from_pretrained(model_path).to(device)
-            logging.info(f"Translation model loaded locally on {device.upper()}")
-        except (OSError, ValueError) as e:
-            logging.warning(f"Local model load failed: {e}")
-            logging.info("Downloading translation model from mirror...")
-            os.environ['HF_ENDPOINT'] = 'https://hf-mirror.com'
-            
-            try:
-                tokenizer = AutoTokenizer.from_pretrained(
-                    "Helsinki-NLP/opus-mt-en-zh", 
-                    timeout=30
-                )
-                model = AutoModelForSeq2SeqLM.from_pretrained(
-                    "Helsinki-NLP/opus-mt-en-zh", 
-                    timeout=30
-                ).to(device)
-            except Exception as download_error:
-                logging.error(f"Model download failed: {download_error}")
-                raise
-
-            try:
-                model.save_pretrained(model_path)
-                tokenizer.save_pretrained(model_path)
-                logging.info(f"Translation model cached locally (device: {device})")
-            except Exception as save_error:
-                logging.error(f"Failed to save model: {save_error}")
-        
-        translator = (tokenizer, model)
-    
-    tokenizer, model = translator
-    
-    try:
-        # Split long text into chunks to avoid memory issues
-        max_length = 512
-        text_chunks = [text[i:i+max_length] for i in range(0, len(text), max_length)]
-        translated_chunks = []
-        
-        for chunk in text_chunks:
-            inputs = tokenizer(chunk, return_tensors="pt", max_length=max_length, truncation=True).to(model.device)
-            translated = model.generate(**inputs, max_length=max_length)
-            translated_chunks.append(tokenizer.decode(translated[0], skip_special_tokens=True))
-        
-        return "".join(translated_chunks)
-    except RuntimeError as e:
-        if "CUDA out of memory" in str(e):
-            logging.warning("GPU memory exhausted, falling back to CPU")
-            model.to("cpu")
-            inputs = inputs.to("cpu")
-            translated = model.generate(**inputs, max_length=max_length)
-            return tokenizer.decode(translated[0], skip_special_tokens=True)
-        else:
-            logging.error(f"Translation failed: {e}")
+            completion = self._kimi_client.chat.completions.create(
+                model=self.config.kimi_model,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "你是中英翻译官，将英文翻译成中文。只输出译文，不要额外内容。",
+                    },
+                    {"role": "user", "content": text},
+                ],
+                temperature=0.3,
+            )
+            return completion.choices[0].message.content or text
+        except Exception as exc:
+            logger.error("Kimi 翻译失败: %s", exc)
             return text
 
-def translate_to_chinese_async(text, callback):
-    """Run translation in a separate thread"""
-    def _translate():
-        result = translate_to_chinese(text)
-        callback(result)
-    
-    threading.Thread(target=_translate, daemon=True).start()
+    def _load_local(self) -> None:
+        model_path = os.path.join(self.config.model_dir, "translation_model", "opus-mt-en-zh")
+        os.makedirs(model_path, exist_ok=True)
+        device = pick_device()
+        try:
+            tokenizer = AutoTokenizer.from_pretrained(model_path)
+            model = AutoModelForSeq2SeqLM.from_pretrained(model_path).to(device)
+            logger.info("本地翻译模型已加载，设备: %s", device.upper())
+        except (OSError, ValueError):
+            logger.info("本地未缓存翻译模型，从镜像下载...")
+            os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+            name = "Helsinki-NLP/opus-mt-en-zh"
+            tokenizer = AutoTokenizer.from_pretrained(name, timeout=30)
+            model = AutoModelForSeq2SeqLM.from_pretrained(name, timeout=30).to(device)
+            try:
+                tokenizer.save_pretrained(model_path)
+                model.save_pretrained(model_path)
+                logger.info("翻译模型已缓存至 %s", model_path)
+            except OSError as exc:
+                logger.warning("翻译模型缓存失败: %s", exc)
+        self._local_model = (tokenizer, model)
 
-def detect_speech_activity(data, threshold=SILENCE_THRESHOLD):
-    """Detect voice activity in audio buffer"""
-    energy = np.mean(np.abs(data))
-    return energy > threshold
-
-def process_buffer_async(buffer_data):
-    """Asynchronous audio processing pipeline"""
-    global final_transcription
-    
-    text = process_audio(buffer_data)
-    if text:
-        with buffer_lock:
-            final_transcription = smart_append_text(final_transcription, text)
-            
-            if len(final_transcription) > MAX_LENGTH:
-                final_transcription = final_transcription[-(MAX_LENGTH // 3):]
-        
-        latest_text = final_transcription.strip()
-        
-        if latest_text and (not hasattr(process_buffer_async, 'last_translated') or 
-                           latest_text != process_buffer_async.last_translated):
-            def _print_translation(translated_text):
-                if CLEAR_CONSOLE and latest_text:
-                    os.system('cls' if os.name == 'nt' else 'clear')
-                # Improved output formatting
-                print("\n" + "=" * 50)
-                print(f"English: {latest_text}")
-                print("-" * 50)
-                print(f"Chinese: {translated_text}")
-                print("=" * 50 + "\n")
-                process_buffer_async.last_printed = (latest_text, translated_text)
-            
-            translate_to_chinese_async(latest_text, _print_translation)
-            process_buffer_async.last_translated = latest_text
-
-def record_audio():
-    """
-    Main recording function that captures and processes audio in real-time
-    """
-    global audio_buffer, is_recording, processing_thread
-    
-    with loopback.recorder(samplerate=RATE) as mic:
-        consecutive_silence_chunks = 0
-        speech_detected = False
-        last_processed_time = time.time()
-        
-        while is_recording:
-            data = mic.record(numframes=CHUNK)
-            if data.ndim > 1:
-                data = np.mean(data, axis=1)
-            
-            has_speech = detect_speech_activity(data)
-            
-            if has_speech:
-                speech_detected = True
-                consecutive_silence_chunks = 0
-                audio_buffer = np.concatenate((audio_buffer, data))
-            else:
-                if speech_detected:
-                    consecutive_silence_chunks += 1
-                    audio_buffer = np.concatenate((audio_buffer, data))
-            
-            current_time = time.time()
-            buffer_duration = len(audio_buffer) / RATE
-            
-            should_process = (
-                (speech_detected and consecutive_silence_chunks >= SILENCE_CHUNKS) or
-                buffer_duration > MAX_AUDIO_LENGTH or
-                (speech_detected and current_time - last_processed_time > 5)
-            )
-            
-            if should_process and len(audio_buffer) > MIN_AUDIO_LENGTH * RATE:
-                # 创建音频数据的副本用于处理
-                process_data = np.copy(audio_buffer)
-                
-                # 启动新的处理线程
-                if processing_thread is not None and processing_thread.is_alive():
-                    processing_thread.join(timeout=0.1)
-                
-                processing_thread = threading.Thread(
-                    target=process_buffer_async,
-                    args=(process_data,),
-                    daemon=True
+    def _translate_local(self, text: str) -> str:
+        if self._local_model is None:
+            self._load_local()
+        tokenizer, model = self._local_model
+        max_length = 512
+        try:
+            chunks = [text[i:i + max_length] for i in range(0, len(text), max_length)]
+            results = []
+            for chunk in chunks:
+                inputs = tokenizer(
+                    chunk, return_tensors="pt", max_length=max_length, truncation=True
+                ).to(model.device)
+                translated = model.generate(**inputs, max_length=max_length)
+                results.append(
+                    tokenizer.decode(translated[0], skip_special_tokens=True)
                 )
-                processing_thread.start()
-                
-                # 重置录音缓冲区和状态
-                audio_buffer = np.empty((0,), dtype=np.float32)
-                speech_detected = False
-                consecutive_silence_chunks = 0
-                last_processed_time = current_time
+            return "".join(results)
+        except RuntimeError as exc:
+            if "CUDA out of memory" not in str(exc):
+                logger.error("翻译失败: %s", exc)
+                return text
+            logger.warning("显存不足，切换到 CPU 重试")
+            model.to("cpu")
+            inputs = tokenizer(
+                text, return_tensors="pt", max_length=max_length, truncation=True
+            )
+            translated = model.generate(**inputs, max_length=max_length)
+            return tokenizer.decode(translated[0], skip_special_tokens=True)
 
-# Main execution
-if __name__ == "__main__":
-    # Select model size
-    model_size = "base"  # Can be "tiny", "base"，"small", "medium", "large"
-    transcription_model = load_whisper_model(model_size)  # Use the selected model
 
-    # Get audio devices
-    speakers = sc.all_speakers()
-    microphones = sc.all_microphones()
+class TranslationWorker:
+    """单 worker 串行翻译并打印，保证输出顺序与转写一致."""
 
-    # Log available devices
-    logging.info("\nAvailable speakers:")
-    for speaker in speakers:
-        logging.info(f"- {speaker.name}")
+    def __init__(self, translator: Translator, on_result: Callable[[str, str], None]):
+        self.translator = translator
+        self.on_result = on_result
+        self._queue: queue.Queue = queue.Queue()
+        self._thread = threading.Thread(target=self._run, daemon=True)
 
-    logging.info("\nAvailable microphones:")
-    for mic in microphones:
-        logging.info(f"- {mic.name.encode('ascii', 'ignore').decode('ascii')}")
+    def start(self) -> None:
+        self._thread.start()
 
-    # Set up default audio device
-    default_speaker = sc.default_speaker()
-    loopback = sc.get_microphone(id=str(default_speaker.name), include_loopback=True)
-    logging.info(f"\nUsing default speaker: {default_speaker.name}")
+    def submit(self, text: str) -> None:
+        self._queue.put(text)
 
-    # Start recording thread
-    recording_thread = threading.Thread(target=record_audio, daemon=True)
-    recording_thread.start()
-
-    try:
-        print("Real-time audio transcription and translation started. Press Ctrl+C to stop...")
+    def _run(self) -> None:
         while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        logging.info("Stopping recording...")
-        is_recording = False
-        recording_thread.join(timeout=2)
-        logging.info("Recording stopped.")
+            text = self._queue.get()
+            try:
+                translated = self.translator.translate(text)
+                self.on_result(text, translated)
+            except Exception as exc:
+                logger.error("翻译线程异常: %s", exc)
+            finally:
+                self._queue.task_done()
+
+
+class TranscriberApp:
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.model = load_whisper_model(config)
+        self.translator = Translator(config)
+        self.worker = TranslationWorker(self.translator, self._print_result)
+        self.worker.start()
+
+        self._buffer = np.empty((0,), dtype=np.float32)
+        self._transcript = ""
+        self._last_translated = ""
+        self._buffer_lock = threading.Lock()
+        self._running = threading.Event()
+        self._loopback = None
+
+    def _print_result(self, english: str, chinese: str) -> None:
+        print("\n" + "=" * 50)
+        print(f"English: {english}")
+        print("-" * 50)
+        print(f"Chinese: {chinese}")
+        print("=" * 50 + "\n", flush=True)
+
+    def _transcribe(self, audio: np.ndarray) -> str:
+        duration = len(audio) / self.config.rate
+        if duration < self.config.min_audio_length:
+            return ""
+        audio = to_mono(audio)
+        remainder = len(audio) % 16000
+        if remainder:
+            audio = np.pad(audio, (0, 16000 - remainder))
+        try:
+            result = self.model.transcribe(
+                audio, fp16=(pick_device() == "cuda"), verbose=False
+            )
+            return result["text"].strip()
+        except Exception as exc:
+            logger.error("转写失败: %s", exc)
+            return ""
+
+    def _process_buffer(self, audio: np.ndarray) -> None:
+        text = self._transcribe(audio)
+        if not text:
+            return
+        with self._buffer_lock:
+            self._transcript = trim_transcript(
+                smart_append_text(self._transcript, text),
+                self.config.max_transcript_length,
+            )
+            latest = self._transcript.strip()
+        if latest and latest != self._last_translated:
+            self._last_translated = latest
+            self.worker.submit(latest)
+
+    def _detect_speech(self, data: np.ndarray) -> bool:
+        return float(np.mean(np.abs(data))) > self.config.silence_threshold
+
+    def _init_audio(self) -> None:
+        speakers = sc.all_speakers()
+        microphones = sc.all_microphones()
+        logger.info("可用扬声器: %s", [s.name for s in speakers])
+        logger.info("可用麦克风: %s", [m.name for m in microphones])
+        speaker = sc.default_speaker()
+        self._loopback = sc.get_microphone(
+            id=str(speaker.name), include_loopback=True
+        )
+        logger.info("使用默认扬声器: %s", speaker.name)
+
+    def _record_loop(self) -> None:
+        cfg = self.config
+        silence_count = 0
+        speech_detected = False
+        last_processed = time.time()
+
+        with self._loopback.recorder(samplerate=cfg.rate) as mic:
+            while self._running.is_set():
+                data = to_mono(mic.record(numframes=cfg.chunk))
+
+                if self._detect_speech(data):
+                    speech_detected = True
+                    silence_count = 0
+                    self._buffer = np.concatenate((self._buffer, data))
+                elif speech_detected:
+                    silence_count += 1
+                    self._buffer = np.concatenate((self._buffer, data))
+
+                duration = len(self._buffer) / cfg.rate
+                now = time.time()
+                should_process = (
+                    (speech_detected and silence_count >= cfg.silence_chunks)
+                    or duration > cfg.max_audio_length
+                    or (speech_detected and now - last_processed > cfg.max_silence_wait)
+                )
+                if should_process and duration >= cfg.min_audio_length:
+                    snapshot = self._buffer.copy()
+                    self._buffer = np.empty((0,), dtype=np.float32)
+                    speech_detected = False
+                    silence_count = 0
+                    last_processed = now
+                    threading.Thread(
+                        target=self._process_buffer, args=(snapshot,), daemon=True
+                    ).start()
+
+    def run(self) -> None:
+        self._init_audio()
+        self._running.set()
+        threading.Thread(target=self._record_loop, daemon=True).start()
+        print("实时转写翻译已启动，按 Ctrl+C 停止...", flush=True)
+        try:
+            while self._running.is_set():
+                time.sleep(0.5)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self.stop()
+
+    def stop(self) -> None:
+        self._running.clear()
+        logger.info("已停止录音")
+
+
+def main() -> None:
+    config = Config()
+    TranscriberApp(config).run()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,6 @@
+numpy
+soundcard
+torch
+openai-whisper
+transformers
+openai>=1.0
