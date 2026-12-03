@@ -189,29 +189,16 @@ class Translator:
             return text
 
     def _load_local(self) -> None:
-        model_path = os.path.join(
-            self.config.model_dir, "translation_model", "opus-mt-en-zh"
-        )
-        os.makedirs(model_path, exist_ok=True)
+        # 直接用 HuggingFace 标准缓存加载，不走自定义 save_pretrained。
+        # Marian 模型的 save_pretrained 不会保存 source.spm/target.spm，
+        # 二次加载会因缺文件失败，标准缓存则完整可靠。
+        os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+        name = "Helsinki-NLP/opus-mt-en-zh"
         device = pick_device()
-        try:
-            tokenizer = AutoTokenizer.from_pretrained(model_path)
-            model = AutoModelForSeq2SeqLM.from_pretrained(model_path).to(device)
-            logger.info("本地翻译模型已加载，设备: %s", device.upper())
-        except (OSError, ValueError):
-            logger.info("本地未缓存翻译模型，从镜像下载...")
-            # 国内环境优先走镜像，提升首次下载成功率
-            os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
-            name = "Helsinki-NLP/opus-mt-en-zh"
-            tokenizer = AutoTokenizer.from_pretrained(name)
-            model = AutoModelForSeq2SeqLM.from_pretrained(name).to(device)
-            try:
-                tokenizer.save_pretrained(model_path)
-                model.save_pretrained(model_path)
-                logger.info("翻译模型已缓存至 %s", model_path)
-            except OSError as exc:
-                logger.warning("翻译模型缓存失败: %s", exc)
+        tokenizer = AutoTokenizer.from_pretrained(name)
+        model = AutoModelForSeq2SeqLM.from_pretrained(name).to(device)
         self._local_model = (tokenizer, model)
+        logger.info("翻译模型已加载，设备: %s", device.upper())
 
     @staticmethod
     def _translate_chunks(
