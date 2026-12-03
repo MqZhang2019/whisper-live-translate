@@ -200,10 +200,11 @@ class Translator:
             logger.info("本地翻译模型已加载，设备: %s", device.upper())
         except (OSError, ValueError):
             logger.info("本地未缓存翻译模型，从镜像下载...")
+            # 国内环境优先走镜像，提升首次下载成功率
             os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
             name = "Helsinki-NLP/opus-mt-en-zh"
-            tokenizer = AutoTokenizer.from_pretrained(name, timeout=30)
-            model = AutoModelForSeq2SeqLM.from_pretrained(name, timeout=30).to(device)
+            tokenizer = AutoTokenizer.from_pretrained(name)
+            model = AutoModelForSeq2SeqLM.from_pretrained(name).to(device)
             try:
                 tokenizer.save_pretrained(model_path)
                 model.save_pretrained(model_path)
